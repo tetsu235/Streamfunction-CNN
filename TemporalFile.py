@@ -6,7 +6,7 @@ from numpy import rint
 import numpy as np
 
 # Path to your local HDF5 file
-file_path = "./datasets/ns_incom_inhom_2d_512-0.h5"
+file_path = "./outputs/predicted_flowdata.h5"
 
 with h5py.File(file_path, "r") as f:
     # Print all top-level keys/groups
@@ -20,9 +20,12 @@ with h5py.File(file_path, "r") as f:
         elif isinstance(item, h5py.Group):
             print(f"Group: '{key}' (contains nested items)")
 
+    print(f["psi_pred"][1, 50:53, :3, :3])
+
 
     print(dict(f.attrs))
 
+    '''
     def inspect(name, obj):
         if isinstance(obj, h5py.Dataset):
             print(name, "shape:", obj.shape, "dtype:", obj.dtype)
@@ -59,4 +62,4 @@ with h5py.File(file_path, "r") as f:
     dx = Lx/nx
     dy = Ly/ny
 
-    print(dx , dy)
+    print(dx , dy) '''

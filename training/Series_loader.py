@@ -57,6 +57,7 @@ from pathlib import Path
 from typing import Any
 
 import h5py
+import numpy as np
 import torch
 from torch import nn
 
@@ -139,6 +140,59 @@ def average_pool_series(
         return series
     return F.avg_pool2d(series, kernel_size=kernel, stride=kernel, padding=0)
 
+def estimate_loss_scales(
+    targets: torch.Tensor, *, dx: float, dy: float, dt: float, stride: int = 10,
+) -> dict[str, float]:
+    """RMS scales of the TRUE fields, used to make every loss term O(1).
+
+    targets: one series [T, 2, H, W] with channels [u, v] on the loss grid.
+    Every stride-th interior time is used. Returns
+        scale_u, scale_v: RMS of u and v,
+        scale_div: RMS of the velocity gradients u_x, v_y,
+        scale_momentum: RMS of omega_t, omega = v_x - u_y (centred differences).
+    """
+    n_times = targets.shape[0]
+    centers = torch.arange(1, n_times - 1, max(int(stride), 1))
+    if len(centers) == 0:
+        raise ValueError("Need at least 3 frames to estimate loss scales.")
+
+    def rms(values: torch.Tensor) -> float:
+        return max(float(values.double().square().mean().sqrt()), 1e-30)
+
+    def ddx(field: torch.Tensor) -> torch.Tensor:
+        return (field[..., 1:-1, 2:] - field[..., 1:-1, :-2]) / (2 * dx)
+
+    def ddy(field: torch.Tensor) -> torch.Tensor:
+        return (field[..., 2:, 1:-1] - field[..., :-2, 1:-1]) / (2 * dy)
+
+    def vorticity(index: torch.Tensor) -> torch.Tensor:
+        frames = targets[index].double()
+        return ddx(frames[:, 1]) - ddy(frames[:, 0])
+
+    current = targets[centers].double()
+    omega_t = (vorticity(centers + 1) - vorticity(centers - 1)) / (2 * dt)
+    gradients = torch.cat((ddx(current[:, 0]), ddy(current[:, 1])))
+    return {
+        "scale_u": rms(current[:, 0]),
+        "scale_v": rms(current[:, 1]),
+        "scale_div": rms(gradients),
+        "scale_momentum": rms(omega_t),
+    }
+
+
+def forcing_curl_on_loss_grid(
+    force: torch.Tensor, *, dx: float, dy: float,
+) -> torch.Tensor:
+    """curl f = d(f_v)/dx - d(f_u)/dy for a steady force [2, H, W] (channels
+    [f_u, f_v], already pooled and channel-swapped like the velocity). Returns
+    the loss region [H-4, W-4], matching physics_fields."""
+    from losses.StreamfunctionLoss import centered_derivative
+
+    f_u, f_v = force[0].double(), force[1].double()
+    return (centered_derivative(f_v, order_x=1, order_y=0, dx=dx, dy=dy)
+            - centered_derivative(f_u, order_x=0, order_y=1, dx=dx, dy=dy)).float()
+
+
 def train_hdf5_series(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -153,6 +207,9 @@ def train_hdf5_series(
     device: torch.device | str,
     input_key: str | None = None,
     downsample_factor: int | tuple[int, int] = 1,
+    target_downsample_factor: int | tuple[int, int] = 1,
+    swap_velocity_channels: bool = False,
+    time_start: int = 0,
     time_key: str | None = None,
     series_indices: Sequence[int] | None = None,
     batch_size: int = 1,
@@ -161,8 +218,17 @@ def train_hdf5_series(
     seed: int | None = None,
     cost_params: Mapping[str, Any] | None = None,
     log_every: int = 1,
+    compute_loss_scales: bool = False,
+    force_key: str | None = None,
+    max_grad_norm: float | None = None,
 ) -> list[float]:
     """Load, train on, and release each series before loading the next one.
+
+    compute_loss_scales=True measures scale_u/scale_v/scale_div/scale_momentum
+    on each series' targets (estimate_loss_scales) and passes them to the loss,
+    so each term is divided by its natural size. force_key names a steady body
+    force [S,H,W,2] or [H,W,2]; its curl is added to the vorticity residual.
+    max_grad_norm clips the gradient norm before every update.
 
     Pass your already-created model and optimizer; neither is reinitialized.
     batch_size counts triplets: batch_size=1 sends 3 frames to the CNN.
@@ -175,6 +241,19 @@ def train_hdf5_series(
     uniform timing yourself. Supplying times does not sort or resample data.
 
     cost_params contains loss weights/options; dx/dy/dt/nu are separate above.
+    target_downsample_factor average-pools the velocity TARGETS (and, with
+    input_key=None, the inputs that share them) before training, e.g. 4 maps
+    512x512 to 128x128. dx/dy must then be the POOLED grid spacings. A separate
+    input_key dataset is not pooled by it; use downsample_factor for inputs.
+    downsample_factor is applied to the inputs afterwards, on top of it.
+
+    swap_velocity_channels=True treats stored channel 0 as v and channel 1 as
+    u. For data stored as [x, y] arrays with (u, v) channels (e.g. PhiFlow /
+    PDEBench), this is the mirror image of the true flow about the diagonal;
+    the incompressible equations are invariant under that mirror, so training
+    is consistent while arrays keep their stored orientation.
+    time_start drops the first saved frames of every series (start-up transient).
+
     Uses streamfunction_loss.cost_function via train_multiple_series.
     Returns one mean training cost per global epoch.
     """
@@ -191,6 +270,12 @@ def train_hdf5_series(
         n_series, n_times, height, width, channels = velocities.shape
         if channels != 2 or min(height, width) < 5:
             raise ValueError("Velocity targets need channels [u, v] and a grid >= 5x5.")
+        # Validate pooling before any data is read.
+        target_height, target_width = pooled_spatial_shape(
+            height, width, target_downsample_factor,
+        )
+        if min(target_height, target_width) < 5:
+            raise ValueError("Pooled velocity targets still need a grid >= 5x5.")
 
         input_data = velocities if input_key is None else _frame_dataset(hdf, input_key)
         if input_data.shape[:2] != (n_series, n_times):
@@ -204,7 +289,18 @@ def train_hdf5_series(
                     or timestamps.dtype.kind not in "iuf"):
                 raise ValueError("time_key must name real timestamps [T] or [S,T].")
 
+        forces = None
+        if force_key is not None:
+            if force_key not in hdf:
+                raise KeyError(f"Force dataset {force_key!r} not found. Run inspect_hdf5(file_path).")
+            forces = hdf[force_key]
+            if forces.ndim not in (3, 4) or forces.shape[-1] != 2 or tuple(forces.shape[-3:-1]) != (height, width):
+                raise ValueError(f"{force_key!r} must be [S,H,W,2] or [H,W,2] on the velocity grid.")
+
         indices = list(range(n_series)) if series_indices is None else list(series_indices)
+        if isinstance(time_start, bool) or not isinstance(time_start, Integral) \
+                or not 0 <= time_start <= n_times - 3:
+            raise ValueError(f"time_start must leave at least 3 of {n_times} frames.")
         if not indices or any(
             isinstance(i, bool) or not isinstance(i, Integral) or not 0 <= i < n_series
             for i in indices
@@ -219,16 +315,22 @@ def train_hdf5_series(
         def load_series(series_index: int) -> FlowSeries:
             # Read ONLY this series, converting to float32 during the disk read.
             # Avoid velocities[:] or velocities[()], which read every series.
-            array = velocities.astype("float32")[series_index]
+            array = velocities.astype("float32")[series_index][time_start:]
+            if swap_velocity_channels:
+                # Copy: torch.from_numpy cannot share a negatively strided view.
+                array = np.ascontiguousarray(array[..., ::-1])
 
             # [T,H,W,2] -> [T,2,H,W]. These operations share the array storage;
             # no extra full-series copy is needed for the axis change.
             targets = torch.from_numpy(array).permute(0, 3, 1, 2)
+            # Optional reduced-resolution training: pool the targets themselves.
+            # The full-resolution array is released when this function returns.
+            targets = average_pool_series(targets, factor=target_downsample_factor)
 
             if input_data.id == velocities.id:
                 inputs = targets
             else:
-                input_array = input_data.astype("float32")[series_index]
+                input_array = input_data.astype("float32")[series_index][time_start:]
                 inputs = torch.from_numpy(input_array).permute(0, 3, 1, 2)
 
             inputs = average_pool_series(inputs, factor=downsample_factor)
@@ -239,12 +341,26 @@ def train_hdf5_series(
                     timestamps.astype("float64")[:]
                     if timestamps.ndim == 1
                     else timestamps.astype("float64")[series_index]
-                )
+                )[time_start:]
                 times = torch.from_numpy(time_values)
+
+            loss_params: dict[str, Any] = {}
+            if compute_loss_scales:
+                loss_params.update(estimate_loss_scales(targets, dx=dx, dy=dy, dt=dt))
+                print("Series", series_index, "loss scales:",
+                      {k: f"{v:.4g}" for k, v in loss_params.items()}, flush=True)
+            if forces is not None:
+                force = np.asarray(forces[series_index] if forces.ndim == 4 else forces[:], np.float32)
+                if swap_velocity_channels:
+                    force = np.ascontiguousarray(force[..., ::-1])
+                force_t = average_pool_series(
+                    torch.from_numpy(force).permute(2, 0, 1)[None], factor=target_downsample_factor,
+                )[0]
+                loss_params["forcing_curl"] = forcing_curl_on_loss_grid(force_t, dx=dx, dy=dy)
 
             return FlowSeries(
                 inputs=inputs, targets=targets, times=times,
-                dx=dx, dy=dy, dt=dt, nu=nu,
+                dx=dx, dy=dy, dt=dt, nu=nu, loss_params=loss_params or None,
             )
 
         # 3. Reuse your epoch -> series -> triplet-batch loop. It deletes its
@@ -264,4 +380,5 @@ def train_hdf5_series(
             num_workers=0,
             seed=seed,
             log_every=log_every,
+            max_grad_norm=max_grad_norm,
         )

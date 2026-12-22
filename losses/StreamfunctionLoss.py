@@ -19,6 +19,19 @@ are the OUTPUT grid spacings; dt is the saved-frame interval, not necessarily
 the CFD solver's time step. Use consistent physical units or a consistent
 nondimensionalization. Undo independent field normalization before this loss.
 
+Optional additions (all default to the original behaviour)
+-----------------------------------------------------------
+* forcing_curl: curl of a steady body force, [H-4, W-4] on the loss region.
+  The residual becomes R - forcing_curl (omega_t + u.grad(omega) =
+  nu*lap(omega) + curl f).
+* scale_u, scale_v, scale_momentum: RMS scales from the TRUE data. Each term
+  is divided by its scale squared, so all three are O(1) and lambda_* weight
+  them as intended. Without them the 4th-derivative residual is ~1e10 larger.
+* output="velocity": the network predicts [u, v] directly (2 channels). The
+  data terms compare them with the targets on the same region; an optional
+  lambda_div penalizes the divergence (soft mass conservation). The momentum
+  residual is only implemented for output="psi".
+
 Discretization
 --------------
 * Time: centered difference of omega at t[k-1], t[k+1], divided by 2*dt.
@@ -186,6 +199,7 @@ def centered_derivative(
 def physics_fields(
     psi_pred: Tensor, *, dx: float, dy: float, dt: float, nu: float,
     window_length: int | None = None,
+    forcing_curl: Tensor | None = None,
 ) -> dict[str, Tensor]:
     """Compute velocities and each term of the vorticity-transport residual.
 
@@ -222,8 +236,13 @@ def physics_fields(
     )
     viscous = -nu * laplacian_omega
 
-    # 5. This is the curl-of-momentum (vorticity-transport) residual.
+    # 5. This is the curl-of-momentum (vorticity-transport) residual. A steady
+    #    body force f adds curl f to the right-hand side.
     residual = time_term + advection + viscous
+    if forcing_curl is not None:
+        if tuple(forcing_curl.shape) != tuple(residual.shape[-2:]):
+            raise ValueError(f"forcing_curl must have shape {tuple(residual.shape[-2:])}.")
+        residual = residual - forcing_curl.to(device=residual.device, dtype=residual.dtype)
     return {
         "u": u, "v": v, "omega": omega[:, 1:-1],
         "time": time_term, "advection": advection, "viscous": viscous,
@@ -245,8 +264,16 @@ def loss_components(
     lambda_momentum: float = 1.0,
     window_length: int | None = None,
     reduction: str = "mean",
+    scale_u: float = 1.0,
+    scale_v: float = 1.0,
+    scale_momentum: float = 1.0,
+    forcing_curl: Tensor | None = None,
 ) -> dict[str, Tensor]:
     """Return scalar total and unweighted u, v, momentum losses.
+
+    scale_u, scale_v, scale_momentum: each term is divided by its scale squared
+        (e.g. the RMS of the true u, v and omega_t), making the terms O(1).
+    forcing_curl: optional curl of the body force on the loss region [H-4, W-4].
 
     target: velocity observations [B,T,2,H,W] or [B*T,2,H,W], matching the
         prediction's grid, time order, device, and floating dtype exactly.
@@ -268,8 +295,13 @@ def loss_components(
     )
     if not any(weights):
         raise ValueError("At least one loss weight must be positive.")
+    scales = (
+        _scalar("scale_u", scale_u),
+        _scalar("scale_v", scale_v),
+        _scalar("scale_momentum", scale_momentum),
+    )
     psi = _as_sequence(psi_pred, 1, window_length, "psi_pred")
-    fields = physics_fields(psi, dx=dx, dy=dy, dt=dt, nu=nu)
+    fields = physics_fields(psi, dx=dx, dy=dy, dt=dt, nu=nu, forcing_curl=forcing_curl)
 
     # Validate labels before arithmetic to prevent unintended broadcasting.
     if target is not None:
@@ -288,26 +320,99 @@ def loss_components(
 
     # 6. Compare reconstructed u and v with co-located reference velocities.
     zero = psi.new_zeros(())
-    loss_u = squared_error(fields["u"] - target[:, :, 0:1]) if weights[0] else zero
-    loss_v = squared_error(fields["v"] - target[:, :, 1:2]) if weights[1] else zero
+    loss_u = squared_error(fields["u"] - target[:, :, 0:1]) / scales[0] ** 2 if weights[0] else zero
+    loss_v = squared_error(fields["v"] - target[:, :, 1:2]) / scales[1] ** 2 if weights[1] else zero
 
     # 7. Penalize the pointwise PDE residual, then combine the three costs.
-    loss_momentum = squared_error(fields["momentum_residual"]) if weights[2] else zero
+    loss_momentum = (squared_error(fields["momentum_residual"]) / scales[2] ** 2
+                     if weights[2] else zero)
     total = weights[0] * loss_u + weights[1] * loss_v + weights[2] * loss_momentum
     return {"total": total, "u": loss_u, "v": loss_v, "momentum": loss_momentum}
+
+
+def velocity_loss_components(
+    uv_pred: Tensor,
+    target: Tensor | None = None,
+    inputs: Tensor | None = None,
+    *,
+    dx: float,
+    dy: float,
+    lambda_u: float = 1.0,
+    lambda_v: float = 1.0,
+    lambda_div: float = 0.0,
+    lambda_momentum: float = 0.0,
+    window_length: int | None = None,
+    reduction: str = "mean",
+    scale_u: float = 1.0,
+    scale_v: float = 1.0,
+    scale_div: float = 1.0,
+    **unused: Any,
+) -> dict[str, Tensor]:
+    """Losses for a network that predicts [u, v] directly (no streamfunction).
+
+    Uses exactly the region of loss_components (interior times 1:-1, rows and
+    columns 2:-2), so psi- and velocity-output runs are scored on the same points.
+    lambda_div * mean(div^2) / scale_div^2 is optional soft mass conservation.
+    dt, nu and forcing_curl are accepted (ignored) so both modes share cost_params.
+    """
+    if lambda_momentum:
+        raise ValueError("The momentum residual is only implemented for output='psi'.")
+    if reduction not in ("mean", "sum"):
+        raise ValueError("reduction must be 'mean' or 'sum'.")
+    weights = tuple(_scalar(name, value, allow_zero=True) for name, value in
+                    (("lambda_u", lambda_u), ("lambda_v", lambda_v), ("lambda_div", lambda_div)))
+    if not any(weights):
+        raise ValueError("At least one loss weight must be positive.")
+    scales = tuple(_scalar(name, value) for name, value in
+                   (("scale_u", scale_u), ("scale_v", scale_v), ("scale_div", scale_div)))
+    uv_all = _as_sequence(uv_pred, 2, window_length, "uv_pred")
+    uv = uv_all[:, 1:-1]
+
+    def squared_error(error: Tensor) -> Tensor:
+        return error.square().mean() if reduction == "mean" else error.square().sum()
+
+    zero = uv.new_zeros(())
+    loss_u = loss_v = zero
+    if weights[0] or weights[1]:
+        if target is None:
+            raise ValueError("Velocity targets are required when a data weight is nonzero.")
+        target = _as_sequence(target, 2, uv_all.shape[1], "target")
+        if target.shape != uv_all.shape or target.device != uv.device or target.dtype != uv.dtype:
+            raise ValueError("target must match the prediction grid, device and dtype.")
+        error = (uv - target[:, 1:-1])[..., 2:-2, 2:-2]
+        loss_u = squared_error(error[:, :, 0]) / scales[0] ** 2 if weights[0] else zero
+        loss_v = squared_error(error[:, :, 1]) / scales[1] ** 2 if weights[1] else zero
+    loss_div = zero
+    if weights[2]:
+        divergence = (centered_derivative(uv[:, :, 0:1], order_x=1, order_y=0, dx=dx, dy=dy)
+                      + centered_derivative(uv[:, :, 1:2], order_x=0, order_y=1, dx=dx, dy=dy))
+        loss_div = squared_error(divergence) / scales[2] ** 2
+    total = weights[0] * loss_u + weights[1] * loss_v + weights[2] * loss_div
+    return {"total": total, "u": loss_u, "v": loss_v, "div": loss_div}
 
 
 def cost_function_def(
     psi_pred: Tensor,
     target: Tensor | None = None,
     inputs: Tensor | None = None,
+    *,
+    output: str = "psi",
     **kwargs: Any,
 ) -> Tensor:
     """Scalar loss hook: pass this as cost_fn to the existing train_model.
 
     Required kwargs: dx, dy, dt, nu. See loss_components for optional weights,
     reduction, and temporal layout. Flattened CNN output needs window_length.
+    output="psi" (default): psi_pred is the streamfunction [N,1,H,W].
+    output="velocity": psi_pred is the model's [u, v] prediction [N,2,H,W];
+        see velocity_loss_components.
     """
+    if output == "velocity":
+        return velocity_loss_components(psi_pred, target, inputs, **kwargs)["total"]
+    if output != "psi":
+        raise ValueError("output must be 'psi' or 'velocity'.")
+    kwargs.pop("lambda_div", None)
+    kwargs.pop("scale_div", None)
     return loss_components(psi_pred, target, inputs, **kwargs)["total"]
 
 

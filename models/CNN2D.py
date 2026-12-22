@@ -151,7 +151,7 @@ if __name__ == "__main__":
                 pooling=None,
                 dropout=None,
             )
-            for channels, kernel in [(32, 5), (64, 3), (64, 3), (32, 3)]
+            for channels, kernel in [(16, 3), (16, 3), (16, 3)]
         ],
         "upsample": None,
         # For 2x resolution, replace None above with:

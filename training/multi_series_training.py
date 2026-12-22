@@ -90,8 +90,12 @@ def train_model(
     cost_params: Mapping[str, Any] | None = None,
     *,
     log_every: int = 1,
+    max_grad_norm: float | None = None,
 ) -> list[float]:
     """Train the CNN and return one sample-weighted mean cost per epoch.
+
+    max_grad_norm: if set, gradients are rescaled so their global norm is at
+    most this value before each update (torch.nn.utils.clip_grad_norm_).
 
     Setup order matters: construct model -> move model to device/dtype ->
     construct optimizer from model.parameters() -> call this function.
@@ -147,13 +151,9 @@ def train_model(
         model.train()
         epoch_loss_sum = 0.0
         sample_count = 0
-        batch_count = 0
-        half_batch = 0.5 * len(train_loader) if log_every else 0
         for batch in train_loader:
             # 2. Unpack a batch. Inputs-only batches support future objectives
             #    that use physics/boundary data without a target psi field.
-            if batch_count == half_batch:
-                print("Halfway through this epoch...")
             
             if isinstance(batch, Tensor):
                 inputs, targets = batch, None
@@ -188,8 +188,8 @@ def train_model(
             # 5. Forward pass: evaluate psi_pred = model(inputs). Autograd records
             #    operations so the loss can be differentiated through the CNN.
             psi_pred = model(inputs)
-            if psi_pred.ndim != 4 or psi_pred.shape[:2] != (batch_size, 1):
-                raise ValueError("The model must return psi with shape [N, 1, H, W].")
+            if psi_pred.ndim != 4 or psi_pred.shape[0] != batch_size or psi_pred.shape[1] not in (1, 2):
+                raise ValueError("The model must return psi [N, 1, H, W] or velocity [N, 2, H, W].")
 
             # 6. Evaluate the replaceable objective. All physics belongs in this
             #    callable. The loop never assumes targets are streamfunctions.
@@ -215,7 +215,10 @@ def train_model(
             if any(not torch.isfinite(g).all().item() for g in gradients):
                 raise FloatingPointError("A gradient is NaN or infinite; no update was made for this batch.")
 
-            # 8. Apply one optimizer update using the gradients just calculated.
+            # 8. Optionally limit the gradient norm (guards against the loss
+            #    spikes a stiff physics term can cause), then update the weights.
+            if max_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
             optimizer.step()
 
             # 9. Store a number for reporting, without retaining the graph.
@@ -261,6 +264,9 @@ class FlowSeries:
     nu: float
     targets: Tensor | None = None
     times: Tensor | None = None
+    # Extra per-series loss arguments, e.g. scale_u/scale_v/scale_momentum
+    # measured on this series' targets, or a forcing_curl tensor.
+    loss_params: dict[str, Any] | None = None
 
 
 def train_multiple_series(
@@ -279,6 +285,7 @@ def train_multiple_series(
     num_workers: int = 0,
     seed: int | None = None,
     log_every: int = 1,
+    max_grad_norm: float | None = None,
 ) -> list[float]:
     """Train ONE model across ALL series in every global epoch.
 
@@ -414,6 +421,14 @@ def train_multiple_series(
                         "nu must be finite and nonnegative."
                     )
                 params[name] = float(value)
+            # Per-series extras (loss scales, forcing). Tensors go to the
+            # model's device/dtype here, because train_model only moves batches.
+            model_dtype = next(model.parameters()).dtype
+            for name, value in (series.loss_params or {}).items():
+                if name in {"psi_pred", "target", "inputs", "dx", "dy", "dt", "nu"}:
+                    raise ValueError(f"loss_params must not override {name!r}.")
+                params[name] = (value.to(device=device, dtype=model_dtype)
+                                if isinstance(value, Tensor) else value)
 
             if series.times is not None:
                 times = torch.as_tensor(series.times, device="cpu")
@@ -444,7 +459,7 @@ def train_multiple_series(
             series_mean = train_model(
                 model=model, train_loader=loader, optimizer=optimizer,
                 cost_fn=objective, epochs=1, device=device,
-                cost_params=params, log_every=0,
+                cost_params=params, log_every=0, max_grad_norm=max_grad_norm,
             )[0]
             triplet_count = len(dataset)  # N_time - 2; includes a short last batch.
             epoch_cost_sum += series_mean * triplet_count
@@ -453,6 +468,7 @@ def train_multiple_series(
             # With callback loading, release this trajectory BEFORE loading the
             # next one. No trajectories, outputs, or graphs go into history.
             del loader, dataset, series, source
+            print(f"Finished training sample {series_index + 1}", flush=True)
 
         mean_cost = epoch_cost_sum / epoch_triplet_count
         history.append(mean_cost)

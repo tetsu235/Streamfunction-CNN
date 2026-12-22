@@ -1,1 +1,14 @@
+# Ignore the datasets, which can be downloaded from the Github ReadMe
 datasets/
+
+# Ignore the trained models and output logs
+outputs/
+
+# Ignore the virtual environment
+.venv/
+
+# Ignore the python cache files
+__pycache__/
+
+# Ignore any logs produced by the training process
+*.log
