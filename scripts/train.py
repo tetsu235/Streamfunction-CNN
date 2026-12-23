@@ -111,7 +111,8 @@ CONFIG: dict[str, Any] = {
     "experiment": "F",   # B, C, D or F; overridden by --experiment
     "epochs": 30,
     "batch_size": 1,             # triplets per update (1 triplet = 3 frames)
-    "learning_rate": 1e-3,       # start of the cosine decay
+    "learning_rate": 2e-4,       # start of the cosine decay; at 1e-3 runs B, D and F
+                                 # all collapsed to plain Fourier upsampling
     "min_learning_rate": 1e-5,   # end of the cosine decay
     "max_grad_norm": 0.005,      # same for every experiment; typical norms are 0.003-0.012,
                                  # and the physics switch-on spikes them to 6-20
@@ -321,6 +322,9 @@ def main(config: dict[str, Any], *, inspect_only: bool = False) -> list[dict[str
             dx=config["dx"], dy=config["dy"], dt=config["dt"], nu=config["nu"],
             device=device, velocity_key=config["velocity_key"],
         )
+        # Stop a dead network: once the activations blow up, the learned
+        # correction is constant and the score is stuck at the baseline.
+        collapsed = not val["model"]["rel_l2_velocity"] < 0.98 * val["fourier"]["rel_l2_velocity"]
         row = {"epoch": epoch + 1, "learning_rate": lr, "lambda_momentum": lam,
                "train_cost": train_cost, **{f"val_{k}": v for k, v in val["model"].items()},
                "val_residual": residual["model"], "val_residual_truth": residual["truth"]}
@@ -337,6 +341,11 @@ def main(config: dict[str, Any], *, inspect_only: bool = False) -> list[dict[str
             writer = csv.DictWriter(handle, fieldnames=list(row))
             writer.writeheader()
             writer.writerows(history)
+        if collapsed and config["model"]["baseline"] == "fourier":
+            print(f"Stopping: after epoch {epoch + 1} the model is no better than Fourier upsampling "
+                  f"({val['fourier']['rel_l2_velocity']:.4f}). Training has probably collapsed; "
+                  "try a lower --learning-rate.", flush=True)
+            break
 
     torch.save(checkpoint(history), run_dir / "checkpoint_final.pt")
     print(f"Best validation rel L2 velocity: {best:.4f}")
@@ -350,6 +359,7 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, help="Override CONFIG['epochs'].")
     parser.add_argument("--dataset", choices=sorted(DATASETS), help="Override CONFIG['dataset'].")
     parser.add_argument("--lambda-momentum", type=float, help="Override F's final physics weight.")
+    parser.add_argument("--learning-rate", type=float, help="Override CONFIG['learning_rate'].")
     parser.add_argument("--seed", type=int, help="Override CONFIG['seed'] (repeat runs).")
     parser.add_argument("--file", type=Path, help="Override CONFIG['file_path'].")
     parser.add_argument("--inspect", action="store_true", help="List HDF5 datasets and exit.")
@@ -363,6 +373,8 @@ if __name__ == "__main__":
         settings["dataset"] = args.dataset
     if args.lambda_momentum is not None:
         settings["lambda_momentum"] = args.lambda_momentum
+    if args.learning_rate is not None:
+        settings["learning_rate"] = args.learning_rate
     if args.seed is not None:
         settings["seed"] = args.seed
     if args.file is not None:
