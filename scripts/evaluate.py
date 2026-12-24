@@ -349,18 +349,27 @@ def main() -> None:
 
     out_dir = args.out or (args.checkpoint.parent if args.checkpoint else BASE_DIR / "outputs")
     out_dir.mkdir(parents=True, exist_ok=True)
-    with (out_dir / "evaluation.csv").open("w", newline="", encoding="utf-8") as handle:
+    # Scores on a file other than the run's own test file, or baselines at
+    # another factor, get their own names so they never replace the standard ones.
+    suffix = ""
+    if training and args.file.resolve() != Path(training.get("test_file") or args.file).resolve():
+        suffix = f"_{args.file.stem}"
+    elif not training and (args.file.stem != "decaying_test" or input_factor != 4):
+        suffix = f"_{args.file.stem}_x{input_factor}"
+    metrics_csv = out_dir / f"evaluation{suffix}.csv"
+    spectrum_csv = out_dir / f"energy_spectrum{suffix}.csv"
+    with metrics_csv.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["method", "rel_l2_velocity", "rel_l2_vorticity", "divergence_ratio"])
         for name, m in rows:
             writer.writerow([name, m["rel_l2_velocity"], m["rel_l2_vorticity"], m["divergence_ratio"]])
-    with (out_dir / "energy_spectrum.csv").open("w", newline="", encoding="utf-8") as handle:
+    with spectrum_csv.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         names = ["truth", "bicubic", "fourier"] + (["model"] if "model" in result else [])
         writer.writerow(["k"] + names)
         for k in range(len(result["spectrum_truth"])):
             writer.writerow([k] + [result[f"spectrum_{n}"][k] for n in names])
-    print(f"\nSaved {out_dir / 'evaluation.csv'} and {out_dir / 'energy_spectrum.csv'}")
+    print(f"\nSaved {metrics_csv} and {spectrum_csv}")
 
 
 if __name__ == "__main__":

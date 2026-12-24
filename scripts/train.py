@@ -1,9 +1,11 @@
-"""Train one run of the 4x super-resolution comparison (runs B, C, D, F).
+"""Train one run of the super-resolution comparison (runs B, C, D, F), 4x or 8x.
 
 Run from the StreamfuncCNN folder:
     python -m scripts.train --experiment D          # psi output, velocity loss only
     python -m scripts.train --experiment F          # psi output + vorticity residual
     python -m scripts.train --experiment B          # u, v output, velocity loss only
+    python -m scripts.train --experiment D --scale 8                      # 16x16 -> 128x128
+    python -m scripts.train --experiment D --scale 8 --dataset high_re    # train on another flow
     python -m scripts.train --inspect               # list the HDF5 datasets
 Then score a run against bicubic on the held-out file:
     python -m scripts.evaluate --checkpoint outputs/run_..._F/checkpoint_best.pt
@@ -18,7 +20,10 @@ Run A (bicubic interpolation) needs no training: python -m scripts.evaluate --ba
 Data (--dataset, default "decaying"): unforced periodic 2D turbulence from
 scripts/generate_decaying_turbulence.py, stored at 128x128. The target is that
 128x128 field; the input is it average-pooled 4x to 32x32, so the network learns
-4x super-resolution 32 -> 128. dx, dy, dt and nu come from the file. The
+4x super-resolution 32 -> 128. --scale 8 pools 8x to 16x16 instead (16 -> 128);
+the network gets one more PixelShuffle stage, everything else is unchanged.
+"fukami_re" and "high_re" are the same kind of data at other viscosities.
+dx, dy, dt and nu come from the file. The
 "pdebench" preset keeps the earlier forced data (512 pooled to 128, channels
 swapped, first 50 frames skipped).
 
@@ -78,6 +83,7 @@ DATASETS: dict[str, dict[str, Any]] = {
         "padding_mode": "circular",       # periodic domain
         "baseline": "fourier",            # smooth periodic upsampling for the global skip
     },
+    # "fukami_re" and "high_re" (same settings, other files) are added below.
     # PDEBench ns_incom_inhom (FORCED, walls). 512x512 pooled 4x to a 128x128
     # target, input 32x32. The file stores [x, y] arrays, so channel 0 is read
     # as v; frames 0-49 are a start-up transient.
@@ -95,6 +101,21 @@ DATASETS: dict[str, dict[str, Any]] = {
         "dx": 1 / 512, "dy": 1 / 512, "dt": 0.005, "nu": 0.01,
     },
 }
+
+# The same flow at other viscosities (generate_decaying_turbulence.py --nu ...).
+# Initial Reynolds number Re0 = u* l* / nu with u*^2 = <|u|^2> and
+# l*^2 = 2 <|u|^2> / <omega^2> (Taira, Nair & Brunton 2016); Fukami et al. (2019)
+# trained at Re0 = 74.6 and tested at 87.7.
+#     fukami_re  nu = 6.4e-4  Re0 ~ 75
+#     decaying   nu = 3e-4    Re0 ~ 160
+#     high_re    nu = 1e-4    Re0 ~ 475   (needs --solve-n 512)
+for _name in ("fukami_re", "high_re"):
+    DATASETS[_name] = {
+        **DATASETS["decaying"],
+        "file_path": str(BASE_DIR / "datasets" / f"{_name}_train.h5"),
+        "validation_file": str(BASE_DIR / "datasets" / f"{_name}_val.h5"),
+        "test_file": str(BASE_DIR / "datasets" / f"{_name}_test.h5"),
+    }
 
 # Edit these settings for your experiment. Dataset-specific values come from
 # DATASETS above (and, when present, from the HDF5 file's dx/dy/dt/nu attributes).
@@ -185,7 +206,7 @@ def apply_dataset(config: dict[str, Any]) -> dict[str, Any]:
                        "baseline": preset.pop("baseline"), **config["model"]}
     config = {**preset, **config}
     path = Path(config["file_path"]).expanduser()
-    if config["dataset"] == "decaying":
+    if config["dataset"] != "pdebench":
         for name in ("file_path", "validation_file", "test_file"):
             other = Path(config[name]).expanduser()
             if other.is_file():
@@ -254,6 +275,10 @@ def main(config: dict[str, Any], *, inspect_only: bool = False) -> list[dict[str
 
     output_root = Path(config["output_dir"]).expanduser().resolve()
     tag = f"{experiment}_lam{final_momentum:g}" if experiment == "F" else experiment
+    if input_factor != 4:
+        tag += f"_x{input_factor}"
+    if config["dataset"] != "decaying":
+        tag += f"_{config['dataset']}"
     run_dir = output_root / datetime.now().strftime(f"run_%Y%m%d_%H%M%S_{tag}")
     run_dir.mkdir(parents=True, exist_ok=False)
     config["output_dir"] = str(output_root)
@@ -358,6 +383,8 @@ if __name__ == "__main__":
     parser.add_argument("--experiment", choices=sorted(EXPERIMENTS), help="Override CONFIG['experiment'].")
     parser.add_argument("--epochs", type=int, help="Override CONFIG['epochs'].")
     parser.add_argument("--dataset", choices=sorted(DATASETS), help="Override CONFIG['dataset'].")
+    parser.add_argument("--scale", type=int, choices=(2, 4, 8, 16),
+                        help="Super-resolution factor (default: the dataset preset's, 4).")
     parser.add_argument("--lambda-momentum", type=float, help="Override F's final physics weight.")
     parser.add_argument("--learning-rate", type=float, help="Override CONFIG['learning_rate'].")
     parser.add_argument("--seed", type=int, help="Override CONFIG['seed'] (repeat runs).")
@@ -371,6 +398,8 @@ if __name__ == "__main__":
         settings["epochs"] = args.epochs
     if args.dataset:
         settings["dataset"] = args.dataset
+    if args.scale:
+        settings["input_downsample_factor"] = args.scale
     if args.lambda_momentum is not None:
         settings["lambda_momentum"] = args.lambda_momentum
     if args.learning_rate is not None:
